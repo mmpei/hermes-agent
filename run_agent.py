@@ -15667,8 +15667,27 @@ class AIAgent:
         # standard run_conversation() flow (line ~11823) before the early
         # return reaches us. Do NOT append again — that would duplicate.
 
+        codex_user_message = user_message
+        selected_codex_skills = []
         try:
-            turn = self._codex_session.run_turn(user_input=user_message)
+            from agent.codex_skill_injector import inject_relevant_skills_for_codex
+
+            codex_user_message, selected_codex_skills = inject_relevant_skills_for_codex(
+                user_message,
+                conversation_history=messages,
+                task_id=effective_task_id,
+            )
+            if selected_codex_skills:
+                logger.info(
+                    "Injected %d Hermes skill(s) into codex app-server turn: %s",
+                    len(selected_codex_skills),
+                    ", ".join(s.name for s in selected_codex_skills),
+                )
+        except Exception:
+            logger.debug("codex skill injection raised", exc_info=True)
+
+        try:
+            turn = self._codex_session.run_turn(user_input=codex_user_message)
         except Exception as exc:
             logger.exception("codex app-server turn failed")
             return {
@@ -15749,6 +15768,7 @@ class AIAgent:
             "error": turn.error,
             "codex_thread_id": turn.thread_id,
             "codex_turn_id": turn.turn_id,
+            "codex_injected_skills": [s.name for s in selected_codex_skills],
         }
 
     def _handle_codex_app_server_event(self, note: Dict[str, Any]) -> None:

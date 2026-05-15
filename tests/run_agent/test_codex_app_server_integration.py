@@ -329,6 +329,49 @@ class TestRunConversationCodexPath:
         assert progress[2][0][:3] == ("tool.started", "apply_patch", "update app.py")
         assert interim == [("Inspecting tests", False)]
 
+    def test_relevant_skills_are_injected_into_codex_turn(self, monkeypatch):
+        captured = {}
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            captured["user_input"] = user_input
+            return TurnResult(
+                final_text="done",
+                projected_messages=[{"role": "assistant", "content": "done"}],
+                tool_iterations=0,
+                interrupted=False,
+                error=None,
+                turn_id="turn-stub-1",
+                thread_id="thread-stub-1",
+            )
+
+        class Skill:
+            name = "deploy-helper"
+            score = 42
+
+        def fake_inject(user_message, **kwargs):
+            return (
+                "<hermes_selected_skills>deploy helper body</hermes_selected_skills>"
+                f"\n\n<user_request>\n{user_message}\n</user_request>",
+                [Skill()],
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread-stub-1"
+        )
+        monkeypatch.setattr(
+            "agent.codex_skill_injector.inject_relevant_skills_for_codex",
+            fake_inject,
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation("deploy it")
+
+        assert "deploy helper body" in captured["user_input"]
+        assert "<user_request>\ndeploy it\n</user_request>" in captured["user_input"]
+        assert result["codex_injected_skills"] == ["deploy-helper"]
+
 
 class TestCodexAppServerCwd:
     def test_session_cwd_wins(self, monkeypatch, fake_session):
