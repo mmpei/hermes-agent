@@ -51,7 +51,7 @@ import threading
 from types import SimpleNamespace
 import urllib.request
 import uuid
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from urllib.parse import urlparse, parse_qs, urlunparse
 # NOTE: `from openai import OpenAI` is deliberately NOT at module top — the
 # SDK pulls ~240 ms of imports. We expose `OpenAI` as a thin proxy object
@@ -15660,6 +15660,7 @@ class AIAgent:
                 approval_callback=approval_callback,
                 approval_session_key=getattr(self, "_gateway_session_key", None)
                 or effective_task_id,
+                on_event=self._handle_codex_app_server_event,
             )
 
         # NOTE: the user message is ALREADY appended to messages by the
@@ -15749,6 +15750,143 @@ class AIAgent:
             "codex_thread_id": turn.thread_id,
             "codex_turn_id": turn.turn_id,
         }
+
+    def _handle_codex_app_server_event(self, note: Dict[str, Any]) -> None:
+        """Bridge codex app-server notifications into Hermes progress hooks."""
+        method = note.get("method") or ""
+        params = note.get("params") or {}
+
+        if method == "turn/started":
+            self._emit_codex_progress_started("codex", "started turn", {})
+            return
+
+        if not method.startswith("item/"):
+            return
+
+        item = params.get("item") or {}
+        if not isinstance(item, dict):
+            return
+
+        item_type = item.get("type") or ""
+        if method == "item/started":
+            mapped = self._map_codex_progress_item(item)
+            if mapped is not None:
+                tool_name, preview, args = mapped
+                self._emit_codex_progress_started(tool_name, preview, args)
+            elif item_type in {"plan", "hookPrompt"}:
+                text = self._codex_item_text(item)
+                if text:
+                    self._emit_codex_interim(text)
+            return
+
+        if method == "item/completed":
+            mapped = self._map_codex_progress_item(item)
+            if mapped is not None:
+                tool_name, preview, args = mapped
+                is_error = False
+                if item_type == "commandExecution":
+                    exit_code = item.get("exitCode")
+                    is_error = exit_code is not None and exit_code != 0
+                elif item.get("status") in {"failed", "error"}:
+                    is_error = True
+                self._emit_codex_progress_completed(
+                    tool_name,
+                    preview,
+                    args,
+                    is_error=is_error,
+                )
+
+    def _map_codex_progress_item(
+        self, item: Dict[str, Any]
+    ) -> Optional[Tuple[str, str, Dict[str, Any]]]:
+        item_type = item.get("type") or ""
+        if item_type == "commandExecution":
+            command = item.get("command") or ""
+            cwd = item.get("cwd") or ""
+            return "terminal", str(command), {"command": command, "cwd": cwd}
+        if item_type == "fileChange":
+            changes = item.get("changes") or []
+            preview = self._summarize_codex_file_changes(changes)
+            return "apply_patch", preview, {"changes": changes}
+        if item_type == "mcpToolCall":
+            server = item.get("server") or "mcp"
+            tool = item.get("tool") or "unknown"
+            args = item.get("arguments") or {}
+            if not isinstance(args, dict):
+                args = {"arguments": args}
+            return f"mcp.{server}.{tool}", tool, args
+        if item_type == "dynamicToolCall":
+            tool = item.get("tool") or "unknown"
+            args = item.get("arguments") or {}
+            if not isinstance(args, dict):
+                args = {"arguments": args}
+            return tool, tool, args
+        return None
+
+    def _summarize_codex_file_changes(self, changes: Any) -> str:
+        if not isinstance(changes, list) or not changes:
+            return "file changes"
+        parts: List[str] = []
+        for change in changes[:3]:
+            if not isinstance(change, dict):
+                continue
+            kind = change.get("kind") or {}
+            if isinstance(kind, dict):
+                kind_text = kind.get("type") or "update"
+            else:
+                kind_text = str(kind or "update")
+            path = change.get("path") or change.get("relativePath") or ""
+            parts.append(f"{kind_text} {path}".strip())
+        if len(changes) > 3:
+            parts.append(f"+{len(changes) - 3} more")
+        return ", ".join(p for p in parts if p) or "file changes"
+
+    def _codex_item_text(self, item: Dict[str, Any]) -> str:
+        for key in ("text", "message", "summary"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            if isinstance(value, list):
+                text = "\n".join(str(v).strip() for v in value if str(v).strip())
+                if text:
+                    return text
+        return ""
+
+    def _emit_codex_progress_started(
+        self, tool_name: str, preview: str, args: Dict[str, Any]
+    ) -> None:
+        cb = getattr(self, "tool_progress_callback", None)
+        if cb is None:
+            return
+        try:
+            cb("tool.started", tool_name, preview, args)
+        except Exception:
+            logger.debug("codex progress callback raised", exc_info=True)
+
+    def _emit_codex_progress_completed(
+        self,
+        tool_name: str,
+        preview: str,
+        args: Dict[str, Any],
+        *,
+        is_error: bool = False,
+    ) -> None:
+        cb = getattr(self, "tool_progress_callback", None)
+        if cb is None:
+            return
+        try:
+            cb("tool.completed", tool_name, preview, args, is_error=is_error)
+        except Exception:
+            logger.debug("codex progress callback raised", exc_info=True)
+
+    def _emit_codex_interim(self, text: str) -> None:
+        cb = getattr(self, "interim_assistant_callback", None)
+        if cb is None:
+            return
+        try:
+            cb(text, already_streamed=False)
+        except Exception:
+            logger.debug("codex interim callback raised", exc_info=True)
 
 
 def main(

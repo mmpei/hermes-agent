@@ -254,6 +254,7 @@ class CodexAppServerSession:
                     pending = self._client.take_notification(timeout=0)
                     if pending is None:
                         break
+                    self._emit_event(pending)
                     self._track_pending_file_change(pending)
                     proj = projector.project(pending)
                     if proj.messages:
@@ -262,6 +263,9 @@ class CodexAppServerSession:
                         result.tool_iterations += 1
                     if proj.final_text is not None:
                         result.final_text = proj.final_text
+                    if pending.get("method") == "turn/completed":
+                        turn_complete = True
+                        self._record_turn_completed_error(pending, result)
                 self._handle_server_request(sreq)
                 continue
 
@@ -272,11 +276,7 @@ class CodexAppServerSession:
                 continue
 
             method = note.get("method", "")
-            if self._on_event is not None:
-                try:
-                    self._on_event(note)
-                except Exception:  # pragma: no cover - display callback
-                    logger.debug("on_event callback raised", exc_info=True)
+            self._emit_event(note)
 
             # Track in-progress fileChange items so the approval bridge
             # can surface a real change summary when codex requests
@@ -297,18 +297,7 @@ class CodexAppServerSession:
 
             if method == "turn/completed":
                 turn_complete = True
-                turn_status = (
-                    (note.get("params") or {}).get("turn") or {}
-                ).get("status")
-                if turn_status and turn_status not in ("completed", "interrupted"):
-                    err_obj = (
-                        (note.get("params") or {}).get("turn") or {}
-                    ).get("error")
-                    if err_obj:
-                        result.error = (
-                            f"turn ended status={turn_status}: "
-                            f"{err_obj.get('message') or err_obj}"
-                        )
+                self._record_turn_completed_error(note, result)
 
         if not turn_complete and not result.interrupted:
             # Hit the deadline. Issue interrupt to stop wasted compute.
@@ -319,6 +308,25 @@ class CodexAppServerSession:
         return result
 
     # ---------- internals ----------
+
+    def _emit_event(self, note: dict) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(note)
+        except Exception:  # pragma: no cover - display callback
+            logger.debug("on_event callback raised", exc_info=True)
+
+    def _record_turn_completed_error(self, note: dict, result: TurnResult) -> None:
+        turn = ((note.get("params") or {}).get("turn") or {})
+        turn_status = turn.get("status")
+        if turn_status and turn_status not in ("completed", "interrupted"):
+            err_obj = turn.get("error")
+            if err_obj:
+                result.error = (
+                    f"turn ended status={turn_status}: "
+                    f"{err_obj.get('message') or err_obj}"
+                )
 
     def _issue_interrupt(self, turn_id: Optional[str]) -> None:
         if self._client is None or self._thread_id is None or turn_id is None:

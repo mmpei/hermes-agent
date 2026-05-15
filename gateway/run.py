@@ -15544,6 +15544,10 @@ class GatewayRunner:
                     )
                     maybe_auto_title_kwargs = {
                         "failure_callback": _title_failure_cb,
+                        # Auto-title is a background convenience. Keep
+                        # provider/HTML failures in logs instead of sending a
+                        # warning bubble after an otherwise-successful chat.
+                        "notify_failure": False,
                         "main_runtime": {
                             "model": getattr(agent, "model", None),
                             "provider": getattr(agent, "provider", None),

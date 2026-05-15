@@ -80,6 +80,27 @@ class TestGenerateTitle:
         assert captured[0][0] == "title generation"
         assert captured[0][1] is exc
 
+    def test_can_suppress_failure_callback_on_exception(self):
+        """Gateway can keep auto-title failures in logs without user warnings."""
+        captured = []
+
+        def _cb(task, exc):
+            captured.append((task, exc))
+
+        with patch(
+            "agent.title_generator.call_llm",
+            side_effect=RuntimeError("html error page"),
+        ):
+            result = generate_title(
+                "question",
+                "answer",
+                failure_callback=_cb,
+                notify_failure=False,
+            )
+
+        assert result is None
+        assert captured == []
+
     def test_failure_callback_errors_are_swallowed(self):
         """A broken callback must not crash title generation."""
 
@@ -204,6 +225,7 @@ class TestMaybeAutoTitle:
                 failure_callback=None,
                 main_runtime=None,
                 title_callback=None,
+                notify_failure=True,
             )
 
     def test_forwards_failure_callback_to_worker(self):
@@ -230,6 +252,7 @@ class TestMaybeAutoTitle:
                 failure_callback=_cb,
                 main_runtime=None,
                 title_callback=None,
+                notify_failure=True,
             )
 
     def test_skips_if_no_response(self):

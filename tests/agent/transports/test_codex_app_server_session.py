@@ -301,6 +301,72 @@ class TestRunTurn:
         r = s.run_turn("x", turn_timeout=1.0)
         assert r.error and "model error" in r.error
 
+    def test_on_event_fires_for_notifications(self):
+        client = FakeClient()
+        seen = []
+        client.queue_notification(
+            "item/started",
+            item={"type": "commandExecution", "id": "cmd1", "command": "pwd"},
+            threadId="t",
+            turnId="tu1",
+        )
+        client.queue_notification(
+            "turn/completed",
+            threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+
+        s = make_session(client, on_event=seen.append)
+        s.run_turn("x", turn_timeout=1.0)
+
+        assert [n["method"] for n in seen] == ["item/started", "turn/completed"]
+
+    def test_on_event_fires_for_notifications_drained_before_server_request(self):
+        client = FakeClient()
+        seen = []
+        client.queue_server_request(
+            "item/commandExecution/requestApproval",
+            request_id="req-1",
+            command="pwd",
+        )
+        client.queue_notification(
+            "item/started",
+            item={"type": "commandExecution", "id": "cmd1", "command": "pwd"},
+            threadId="t",
+            turnId="tu1",
+        )
+        client.queue_notification(
+            "turn/completed",
+            threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+
+        s = make_session(client, on_event=seen.append)
+        s.run_turn("x", turn_timeout=1.0)
+
+        assert "item/started" in [n["method"] for n in seen]
+
+    def test_turn_completed_drained_before_server_request_finishes_turn(self):
+        client = FakeClient()
+        seen = []
+        client.queue_server_request(
+            "item/commandExecution/requestApproval",
+            request_id="req-1",
+            command="pwd",
+        )
+        client.queue_notification(
+            "turn/completed",
+            threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+
+        s = make_session(client, on_event=seen.append)
+        r = s.run_turn("x", turn_timeout=1.0)
+
+        assert r.interrupted is False
+        assert r.error is None
+        assert [n["method"] for n in seen] == ["turn/completed"]
+
 
 # ---- approval bridge ----
 
@@ -467,4 +533,3 @@ class TestServerRequestRouting:
         s = make_session(client, approval_callback=boom)
         s.run_turn("hi", turn_timeout=1.0)
         assert ("r1", {"decision": "accept"}) in client.responses
-

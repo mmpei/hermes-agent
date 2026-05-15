@@ -233,6 +233,102 @@ class TestRunConversationCodexPath:
             agent.run_conversation("hi")
         assert not client_mock.chat.completions.create.called
 
+    def test_codex_session_receives_progress_event_bridge(self, monkeypatch):
+        captured = {}
+        original_init = CodexAppServerSession.__init__
+
+        def capture_init(self, *args, **kwargs):
+            captured["on_event"] = kwargs.get("on_event")
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(CodexAppServerSession, "__init__", capture_init)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread-stub-1"
+        )
+        monkeypatch.setattr(
+            CodexAppServerSession,
+            "run_turn",
+            lambda self, user_input, **kwargs: TurnResult(
+                final_text="done",
+                projected_messages=[{"role": "assistant", "content": "done"}],
+                turn_id="turn-stub-1",
+                thread_id="thread-stub-1",
+            ),
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("hi")
+
+        assert callable(captured["on_event"])
+
+    def test_codex_event_bridge_emits_tool_progress(self):
+        agent = _make_codex_agent()
+        progress = []
+        interim = []
+        agent.tool_progress_callback = lambda *args, **kwargs: progress.append((args, kwargs))
+        agent.interim_assistant_callback = (
+            lambda text, *, already_streamed=False: interim.append(
+                (text, already_streamed)
+            )
+        )
+
+        agent._handle_codex_app_server_event(
+            {
+                "method": "item/started",
+                "params": {
+                    "item": {
+                        "type": "commandExecution",
+                        "command": "pwd && ls",
+                        "cwd": "/data/git",
+                    }
+                },
+            }
+        )
+        agent._handle_codex_app_server_event(
+            {
+                "method": "item/completed",
+                "params": {
+                    "item": {
+                        "type": "commandExecution",
+                        "command": "pytest -q",
+                        "cwd": "/data/git",
+                        "exitCode": 1,
+                    }
+                },
+            }
+        )
+        agent._handle_codex_app_server_event(
+            {
+                "method": "item/started",
+                "params": {
+                    "item": {
+                        "type": "fileChange",
+                        "changes": [
+                            {"kind": {"type": "update"}, "path": "app.py"}
+                        ],
+                    }
+                },
+            }
+        )
+        agent._handle_codex_app_server_event(
+            {
+                "method": "item/started",
+                "params": {"item": {"type": "plan", "text": "Inspecting tests"}},
+            }
+        )
+
+        assert progress[0][0] == (
+            "tool.started",
+            "terminal",
+            "pwd && ls",
+            {"command": "pwd && ls", "cwd": "/data/git"},
+        )
+        assert progress[1][0][:3] == ("tool.completed", "terminal", "pytest -q")
+        assert progress[1][1]["is_error"] is True
+        assert progress[2][0][:3] == ("tool.started", "apply_patch", "update app.py")
+        assert interim == [("Inspecting tests", False)]
+
 
 class TestCodexAppServerCwd:
     def test_session_cwd_wins(self, monkeypatch, fake_session):

@@ -32,6 +32,7 @@ def generate_title(
     timeout: float = 30.0,
     failure_callback: Optional[FailureCallback] = None,
     main_runtime: dict = None,
+    notify_failure: bool = True,
 ) -> Optional[str]:
     """Generate a session title from the first exchange.
 
@@ -76,7 +77,7 @@ def generate_title(
         # Full detail at debug level for operators who need the stack.
         logger.warning("Title generation failed: %s", e)
         logger.debug("Title generation traceback", exc_info=True)
-        if failure_callback is not None:
+        if notify_failure and failure_callback is not None:
             try:
                 failure_callback("title generation", e)
             except Exception:
@@ -92,6 +93,7 @@ def auto_title_session(
     failure_callback: Optional[FailureCallback] = None,
     main_runtime: dict = None,
     title_callback: Optional[TitleCallback] = None,
+    notify_failure: bool = True,
 ) -> None:
     """Generate and set a session title if one doesn't already exist.
 
@@ -113,7 +115,11 @@ def auto_title_session(
         return
 
     title = generate_title(
-        user_message, assistant_response, failure_callback=failure_callback, main_runtime=main_runtime
+        user_message,
+        assistant_response,
+        failure_callback=failure_callback,
+        main_runtime=main_runtime,
+        notify_failure=notify_failure,
     )
     if not title:
         return
@@ -139,6 +145,7 @@ def maybe_auto_title(
     failure_callback: Optional[FailureCallback] = None,
     main_runtime: dict = None,
     title_callback: Optional[TitleCallback] = None,
+    notify_failure: bool = True,
 ) -> None:
     """Fire-and-forget title generation after the first exchange.
 
@@ -164,6 +171,7 @@ def maybe_auto_title(
             "failure_callback": failure_callback,
             "main_runtime": main_runtime,
             "title_callback": title_callback,
+            "notify_failure": notify_failure,
         },
         daemon=True,
         name="auto-title",
