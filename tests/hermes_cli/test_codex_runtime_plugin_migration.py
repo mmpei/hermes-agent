@@ -316,18 +316,28 @@ class TestMigrate:
         assert MIGRATION_MARKER in text
         assert "no MCP servers" in text or "no MCP servers, plugins, or permissions" in text
 
-    def test_no_servers_still_writes_permissions_default(self, tmp_path):
-        """Even with zero MCP servers, enabling the runtime should write the
-        default permissions profile so users don't get prompted on every
-        write attempt. This is the fix for quirk #2."""
+    def test_no_servers_does_not_write_permissions_default(self, tmp_path):
+        """The default migration must not write Codex permission defaults.
+
+        The app-server runtime supplies sandbox/write behavior through CLI
+        startup args, which avoids Codex config-schema drift.
+        """
         report = migrate({}, codex_home=tmp_path, discover_plugins=False, expose_hermes_tools=False)
         assert report.written
         text = (tmp_path / "config.toml").read_text()
-        # Codex's schema: top-level `default_permissions` keying a built-in
-        # profile name (prefixed with ":"). NOT a [permissions] section
-        # (which is for *user-defined* profiles with structured fields).
+        assert "default_permissions" not in text
+        assert "[permissions]" not in text
+        assert report.wrote_permissions_default is None
+
+    def test_explicit_permissions_profile_is_still_supported(self, tmp_path):
+        report = migrate({},
+                         codex_home=tmp_path,
+                         discover_plugins=False,
+                         default_permission_profile="workspace",
+                         expose_hermes_tools=False)
+        text = (tmp_path / "config.toml").read_text()
         assert 'default_permissions = ":workspace"' in text
-        assert report.wrote_permissions_default == ":workspace"
+        assert report.wrote_permissions_default == "workspace"
 
     def test_explicit_none_permissions_skips_block(self, tmp_path):
         report = migrate({"mcp_servers": {"x": {"command": "y"}}},

@@ -70,11 +70,12 @@ class CodexAppServerClient:
         self,
         codex_bin: str = "codex",
         codex_home: Optional[str] = None,
+        global_args: Optional[list[str]] = None,
         extra_args: Optional[list[str]] = None,
         env: Optional[dict[str, str]] = None,
     ) -> None:
         self._codex_bin = codex_bin
-        cmd = [codex_bin, "app-server"] + list(extra_args or [])
+        cmd = [codex_bin] + list(global_args or []) + ["app-server"] + list(extra_args or [])
         spawn_env = os.environ.copy()
         if env:
             spawn_env.update(env)

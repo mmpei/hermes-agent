@@ -172,8 +172,8 @@ _VALID_API_MODES = {
     # Optional opt-in: hand the entire turn to a `codex app-server` subprocess
     # so terminal/file-ops/patching/sandboxing run inside Codex's own runtime
     # instead of Hermes' tool dispatch. Gated behind config key
-    # `model.openai_runtime == "codex_app_server"` AND provider in
-    # {"openai", "openai-codex"}. Default is unchanged.
+    # `model.openai_runtime == "codex_app_server"` and provider support.
+    # Default is unchanged.
     "codex_app_server",
 }
 
@@ -198,19 +198,42 @@ def _maybe_apply_codex_app_server_runtime(
     `model.openai_runtime: codex_app_server` in config.yaml.
 
     Default behavior is preserved: when the key is unset, "auto", or empty,
-    this function is a no-op. Only providers in {"openai", "openai-codex"}
-    are eligible — other providers (anthropic, openrouter, etc.) cannot be
-    rerouted through codex.
+    this function is a no-op. Providers in {"openai", "openai-codex"} are
+    eligible. The "custom" provider is also eligible only when it is already
+    using the Codex/Responses transport; this supports OpenAI-compatible
+    endpoints whose model provider is configured in Codex CLI.
 
     Returns the (possibly-rewritten) api_mode."""
     if not model_cfg:
         return api_mode
-    if provider not in ("openai", "openai-codex"):
+    if provider not in ("openai", "openai-codex", "custom"):
+        return api_mode
+    if provider == "custom" and api_mode != "codex_responses":
         return api_mode
     runtime = str(model_cfg.get("openai_runtime") or "").strip().lower()
     if runtime == "codex_app_server":
         return "codex_app_server"
     return api_mode
+
+
+def _apply_codex_app_server_runtime_to_result(
+    result: Dict[str, Any],
+    *,
+    model_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Apply optional Codex app-server routing to a resolved runtime dict."""
+    if not isinstance(result, dict):
+        return result
+    provider = str(result.get("provider") or "").strip().lower()
+    api_mode = str(result.get("api_mode") or "").strip().lower()
+    if not provider or not api_mode:
+        return result
+    result["api_mode"] = _maybe_apply_codex_app_server_runtime(
+        provider=provider,
+        api_mode=api_mode,
+        model_cfg=model_cfg or _get_model_config(),
+    )
+    return result
 
 
 def _resolve_runtime_from_pool_entry(
@@ -1012,7 +1035,10 @@ def resolve_runtime_provider(
     )
     if custom_runtime:
         custom_runtime["requested_provider"] = requested_provider
-        return custom_runtime
+        return _apply_codex_app_server_runtime_to_result(
+            custom_runtime,
+            model_cfg=_get_model_config(),
+        )
 
     provider = resolve_provider(
         requested_provider,
@@ -1393,7 +1419,10 @@ def resolve_runtime_provider(
         explicit_base_url=explicit_base_url,
     )
     runtime["requested_provider"] = requested_provider
-    return runtime
+    return _apply_codex_app_server_runtime_to_result(
+        runtime,
+        model_cfg=model_cfg,
+    )
 
 
 def format_runtime_provider_error(error: Exception) -> str:

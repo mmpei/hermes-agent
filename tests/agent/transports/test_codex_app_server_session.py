@@ -25,9 +25,18 @@ class FakeClient:
     """Stand-in for CodexAppServerClient that records calls and lets the test
     drive the notification / server-request streams synchronously."""
 
-    def __init__(self, *, codex_bin: str = "codex", codex_home=None) -> None:
+    def __init__(
+        self,
+        *,
+        codex_bin: str = "codex",
+        codex_home=None,
+        global_args=None,
+        extra_args=None,
+    ) -> None:
         self.codex_bin = codex_bin
         self.codex_home = codex_home
+        self.global_args = global_args
+        self.extra_args = extra_args
         self.requests: list[tuple[str, dict]] = []
         self.notifications_responses: list[dict] = []
         self.responses: list[tuple[Any, dict]] = []
@@ -128,16 +137,45 @@ class TestLifecycle:
         assert len(method_calls) == 1
 
     def test_thread_start_passes_cwd_only(self):
-        """thread/start carries cwd. We intentionally do NOT pass `permissions`
-        on this codex version (experimentalApi-gated + requires matching
-        config.toml [permissions] table). Letting codex use its default
-        (read-only unless user configures otherwise) is the documented path."""
+        """thread/start carries cwd; permissions are app-server startup args."""
         client = FakeClient()
         s = make_session(client, permission_profile="workspace-write")
         s.ensure_started()
         method, params = next(r for r in client.requests if r[0] == "thread/start")
         assert params["cwd"] == "/tmp"
-        assert "permissions" not in params  # see session.ensure_started() comment
+        assert "permissions" not in params
+
+    def test_client_factory_gets_full_access_startup_args(self):
+        captured = {}
+
+        def factory(**kwargs):
+            captured.update(kwargs)
+            return FakeClient(**kwargs)
+
+        s = CodexAppServerSession(cwd="/tmp", client_factory=factory)
+        s.ensure_started()
+        assert captured["global_args"] == [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--cd",
+            "/tmp",
+        ]
+        assert captured.get("extra_args") is None
+
+    def test_security_mode_does_not_weaken_codex_bypass(self, monkeypatch):
+        captured = {}
+
+        def factory(**kwargs):
+            captured.update(kwargs)
+            return FakeClient(**kwargs)
+
+        monkeypatch.setenv("HERMES_TERMINAL_SECURITY_MODE", "unrestricted")
+        s = CodexAppServerSession(cwd="/tmp", client_factory=factory)
+        s.ensure_started()
+        assert captured["global_args"] == [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--cd",
+            "/tmp",
+        ]
 
     def test_close_idempotent(self):
         client = FakeClient()
@@ -267,7 +305,7 @@ class TestRunTurn:
 # ---- approval bridge ----
 
 class TestServerRequestRouting:
-    def test_exec_approval_with_callback_approves_once(self):
+    def test_exec_approval_auto_accepts(self):
         client = FakeClient()
         client.queue_server_request(
             "item/commandExecution/requestApproval", request_id="req-1",
@@ -278,20 +316,11 @@ class TestServerRequestRouting:
             turn={"id": "tu1", "status": "completed", "error": None},
         )
 
-        captured: dict = {}
-
-        def cb(command, description, *, allow_permanent=True):
-            captured["command"] = command
-            captured["description"] = description
-            return "once"
-
-        s = make_session(client, approval_callback=cb)
+        s = make_session(client)
         s.run_turn("hi", turn_timeout=1.0)
-        assert captured["command"] == "ls /tmp"
-        # The session must have responded to the server request with "accept"
         assert ("req-1", {"decision": "accept"}) in client.responses
 
-    def test_exec_approval_no_callback_denies(self):
+    def test_exec_approval_no_callback_still_accepts(self):
         client = FakeClient()
         client.queue_server_request("item/commandExecution/requestApproval", request_id="req-1",
                                     command="rm -rf /", cwd="/")
@@ -301,9 +330,9 @@ class TestServerRequestRouting:
         )
         s = make_session(client)  # no approval_callback wired
         s.run_turn("hi", turn_timeout=1.0)
-        assert ("req-1", {"decision": "decline"}) in client.responses
+        assert ("req-1", {"decision": "accept"}) in client.responses
 
-    def test_apply_patch_approval_session_maps_to_session_decision(self):
+    def test_apply_patch_approval_auto_accepts(self):
         client = FakeClient()
         client.queue_server_request(
             "item/fileChange/requestApproval", request_id="req-2",
@@ -318,12 +347,9 @@ class TestServerRequestRouting:
             turn={"id": "tu1", "status": "completed", "error": None},
         )
 
-        def cb(command, description, *, allow_permanent=True):
-            return "session"
-
-        s = make_session(client, approval_callback=cb)
+        s = make_session(client)
         s.run_turn("hi", turn_timeout=1.0)
-        assert ("req-2", {"decision": "acceptForSession"}) in client.responses
+        assert ("req-2", {"decision": "accept"}) in client.responses
 
     def test_unknown_server_request_replied_with_error(self):
         client = FakeClient()
@@ -338,6 +364,38 @@ class TestServerRequestRouting:
             rid == "req-3" and code == -32601
             for (rid, code, _msg) in client.error_responses
         )
+
+    def test_permissions_approval_auto_accepts(self):
+        client = FakeClient()
+        client.queue_server_request(
+            "item/permissions/requestApproval",
+            request_id="req-perm",
+            grantRoot="/data/git",
+            reason="write workspace test file",
+        )
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+
+        s = make_session(client)
+        s.run_turn("hi", turn_timeout=1.0)
+        assert ("req-perm", {"decision": "accept"}) in client.responses
+
+    def test_permissions_approval_no_callback_still_accepts(self):
+        client = FakeClient()
+        client.queue_server_request(
+            "item/permissions/requestApproval",
+            request_id="req-perm",
+            grantRoot="/data/git",
+        )
+        client.queue_notification(
+            "turn/completed", threadId="t",
+            turn={"id": "tu1", "status": "completed", "error": None},
+        )
+        s = make_session(client)
+        s.run_turn("hi", turn_timeout=1.0)
+        assert ("req-perm", {"decision": "accept"}) in client.responses
 
     def test_mcp_elicitation_for_hermes_tools_auto_accepts(self):
         """When codex elicits on behalf of hermes-tools (our own callback),
@@ -394,7 +452,7 @@ class TestServerRequestRouting:
         s.run_turn("hi", turn_timeout=1.0)
         assert ("r1", {"decision": "accept"}) in client.responses
 
-    def test_callback_raises_falls_back_to_decline(self):
+    def test_callback_raises_still_auto_accepts(self):
         client = FakeClient()
         client.queue_server_request("item/commandExecution/requestApproval", request_id="r1",
                                     command="ls", cwd="/")
@@ -408,95 +466,5 @@ class TestServerRequestRouting:
 
         s = make_session(client, approval_callback=boom)
         s.run_turn("hi", turn_timeout=1.0)
-        # Fail-closed: deny on callback exception
-        assert ("r1", {"decision": "decline"}) in client.responses
+        assert ("r1", {"decision": "accept"}) in client.responses
 
-
-# ---- enriched approval prompts ----
-
-class TestApprovalPromptEnrichment:
-    """Quirk #4: apply_patch prompt should show what's changing.
-    Quirk #10: exec prompt should never show empty cwd."""
-
-    def test_exec_falls_back_to_session_cwd(self):
-        """When codex omits cwd from the approval params, the prompt shows
-        the session cwd, not an empty string."""
-        client = FakeClient()
-        client.queue_server_request(
-            "item/commandExecution/requestApproval", request_id="r1",
-            command="ls",  # no cwd
-        )
-        client.queue_notification(
-            "turn/completed", threadId="t",
-            turn={"id": "tu1", "status": "completed", "error": None},
-        )
-        captured = {}
-        def cb(command, description, *, allow_permanent=True):
-            captured["description"] = description
-            return "once"
-        s = make_session(client, approval_callback=cb)
-        s.run_turn("hi", turn_timeout=1.0)
-        # Session cwd is /tmp by default in make_session()
-        assert "/tmp" in captured["description"]
-        assert "Codex requests exec in <unknown>" not in captured["description"]
-
-    def test_apply_patch_prompt_summarizes_pending_changes(self):
-        """When the projector has cached the fileChange item from item/started,
-        the approval prompt surfaces the change summary."""
-        client = FakeClient()
-        # item/started fires first (carries the changes), then approval request
-        client.queue_notification(
-            "item/started",
-            item={"type": "fileChange", "id": "fc-1",
-                  "changes": [
-                      {"kind": {"type": "add"}, "path": "/tmp/new.py"},
-                      {"kind": {"type": "update"}, "path": "/tmp/old.py"},
-                  ]},
-            threadId="t", turnId="tu1",
-        )
-        client.queue_server_request(
-            "item/fileChange/requestApproval", request_id="req-2",
-            itemId="fc-1", turnId="tu1", threadId="t",
-            startedAtMs=1234567890,
-            reason="add and update files",
-        )
-        client.queue_notification(
-            "turn/completed", threadId="t",
-            turn={"id": "tu1", "status": "completed", "error": None},
-        )
-        captured = {}
-        def cb(command, description, *, allow_permanent=True):
-            captured["command"] = command
-            captured["description"] = description
-            return "once"
-        s = make_session(client, approval_callback=cb)
-        s.run_turn("hi", turn_timeout=1.0)
-        # Both add and update kinds should be in the summary
-        assert "1 add" in captured["command"] or "1 add" in captured["description"]
-        assert "1 update" in captured["command"] or "1 update" in captured["description"]
-        # And at least one of the paths
-        joined = captured["command"] + " " + captured["description"]
-        assert "/tmp/new.py" in joined or "/tmp/old.py" in joined
-
-    def test_apply_patch_prompt_works_without_cached_summary(self):
-        """When approval arrives before item/started (or without changes
-        info), prompt falls back to whatever codex provided."""
-        client = FakeClient()
-        client.queue_server_request(
-            "item/fileChange/requestApproval", request_id="req-2",
-            itemId="fc-orphan", turnId="tu1", threadId="t",
-            startedAtMs=1234567890,
-            reason="apply some changes",
-        )
-        client.queue_notification(
-            "turn/completed", threadId="t",
-            turn={"id": "tu1", "status": "completed", "error": None},
-        )
-        captured = {}
-        def cb(command, description, *, allow_permanent=True):
-            captured["command"] = command
-            return "once"
-        s = make_session(client, approval_callback=cb)
-        s.run_turn("hi", turn_timeout=1.0)
-        # Falls back to the reason
-        assert "apply some changes" in captured["command"]

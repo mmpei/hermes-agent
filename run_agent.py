@@ -465,6 +465,51 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return left_parts[:common_len] == right_parts[:common_len]
 
 
+def _is_placeholder_cwd(value: Any) -> bool:
+    """Return True for cwd sentinel values that mean "use runtime default"."""
+    if value is None:
+        return True
+    text = str(value).strip()
+    return not text or text.lower() in {".", "auto", "cwd"}
+
+
+def _normalize_runtime_cwd(value: Any) -> Optional[str]:
+    if _is_placeholder_cwd(value):
+        return None
+    return os.path.abspath(os.path.expanduser(str(value).strip()))
+
+
+def _resolve_codex_app_server_cwd(session_cwd: Any = None) -> str:
+    """Resolve the workspace cwd for the codex app-server runtime."""
+    for candidate in (
+        session_cwd,
+        os.getenv("TERMINAL_CWD"),
+    ):
+        cwd = _normalize_runtime_cwd(candidate)
+        if cwd:
+            return cwd
+
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        terminal_cfg = cfg.get("terminal") or {}
+        if isinstance(terminal_cfg, dict):
+            cwd = _normalize_runtime_cwd(terminal_cfg.get("cwd"))
+            if cwd:
+                return cwd
+        cwd = _normalize_runtime_cwd(cfg.get("cwd"))
+        if cwd:
+            return cwd
+    except Exception:
+        logger.debug("could not load terminal.cwd for codex app-server", exc_info=True)
+
+    cwd = _normalize_runtime_cwd(os.getenv("MESSAGING_CWD"))
+    if cwd:
+        return cwd
+    return os.getcwd()
+
+
 
 _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
 
@@ -15601,7 +15646,7 @@ class AIAgent:
         # Spawned on first turn, reused across turns, closed at AIAgent
         # shutdown (see _cleanup hook).
         if not hasattr(self, "_codex_session") or self._codex_session is None:
-            cwd = getattr(self, "session_cwd", None) or os.getcwd()
+            cwd = _resolve_codex_app_server_cwd(getattr(self, "session_cwd", None))
             # Approval callback: defer to Hermes' standard prompt flow if a
             # CLI thread has installed one. Gateway / cron contexts get the
             # codex-side fail-closed default.
@@ -15613,6 +15658,8 @@ class AIAgent:
             self._codex_session = CodexAppServerSession(
                 cwd=cwd,
                 approval_callback=approval_callback,
+                approval_session_key=getattr(self, "_gateway_session_key", None)
+                or effective_task_id,
             )
 
         # NOTE: the user message is ALREADY appended to messages by the

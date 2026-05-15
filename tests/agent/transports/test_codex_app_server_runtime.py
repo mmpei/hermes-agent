@@ -70,6 +70,22 @@ class TestMaybeApplyCodexAppServerRuntime:
         )
         assert got == "codex_app_server"
 
+    def test_opt_in_rewrites_custom_codex_responses(self) -> None:
+        got = _maybe_apply_codex_app_server_runtime(
+            provider="custom",
+            api_mode="codex_responses",
+            model_cfg={"openai_runtime": "codex_app_server"},
+        )
+        assert got == "codex_app_server"
+
+    def test_custom_chat_completions_is_not_rerouted(self) -> None:
+        got = _maybe_apply_codex_app_server_runtime(
+            provider="custom",
+            api_mode="chat_completions",
+            model_cfg={"openai_runtime": "codex_app_server"},
+        )
+        assert got == "chat_completions"
+
     def test_case_insensitive(self) -> None:
         got = _maybe_apply_codex_app_server_runtime(
             provider="openai",
@@ -167,6 +183,7 @@ class TestSpawnEnvIsolation:
 
         class FakePopen:
             def __init__(self, cmd, *args, **kwargs):
+                captured["cmd"] = list(cmd)
                 captured["env"] = kwargs.get("env", {}).copy()
                 # Provide minimal Popen surface so __init__ doesn't crash
                 # on attribute access during construction.
@@ -191,15 +208,66 @@ class TestSpawnEnvIsolation:
         monkeypatch.setattr(subprocess, "Popen", FakePopen)
         monkeypatch.setenv("HOME", "/users/alice")
 
-        client = cas.CodexAppServerClient(codex_bin="codex")
+        client = cas.CodexAppServerClient(
+            codex_bin="codex",
+            global_args=["--sandbox", "workspace-write"],
+            extra_args=["--listen", "stdio://"],
+        )
         client._closed = True  # so close() is a no-op
 
-        # The spawn env must have HOME=/users/alice unchanged
-        assert captured["env"].get("HOME") == "/users/alice", (
-            f"HOME got rewritten in codex spawn env: "
-            f"{captured['env'].get('HOME')!r}. Codex's shell tool's "
-            "subprocesses (gh, git, aws, npm) need the user's real HOME."
+        assert captured["cmd"] == [
+            "codex",
+            "--sandbox",
+            "workspace-write",
+            "app-server",
+            "--listen",
+            "stdio://",
+        ]
+
+    def test_spawn_command_places_global_args_before_app_server(self, monkeypatch):
+        import subprocess
+        from agent.transports import codex_app_server as cas
+
+        captured = {}
+
+        class FakePopen:
+            def __init__(self, cmd, *args, **kwargs):
+                captured["cmd"] = list(cmd)
+                self.stdin = None
+                self.stdout = None
+                self.stderr = None
+                self.pid = 1
+                self.returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(subprocess, "Popen", FakePopen)
+
+        client = cas.CodexAppServerClient(
+            codex_bin="codex",
+            global_args=["--sandbox", "workspace-write"],
+            extra_args=["--listen", "stdio://"],
         )
+        client._closed = True
+
+        assert captured["cmd"] == [
+            "codex",
+            "--sandbox",
+            "workspace-write",
+            "app-server",
+            "--listen",
+            "stdio://",
+        ]
 
     def test_spawn_env_sets_CODEX_HOME_when_provided(self, monkeypatch):
         """CODEX_HOME isolation must still work — that's the whole point
@@ -211,6 +279,7 @@ class TestSpawnEnvIsolation:
 
         class FakePopen:
             def __init__(self, cmd, *args, **kwargs):
+                captured["cmd"] = list(cmd)
                 captured["env"] = kwargs.get("env", {}).copy()
                 self.stdin = None
                 self.stdout = None

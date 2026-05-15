@@ -1365,5 +1365,152 @@ def check_all_command_guards(command: str, env_type: str,
             "user_approved": True, "description": combined_desc}
 
 
+def request_user_approval(
+    command: str,
+    description: str,
+    *,
+    pattern_key: Optional[str] = None,
+    approval_callback=None,
+    allow_permanent: bool = False,
+) -> dict:
+    """Force a one-off approval prompt for non-shell permission requests."""
+    key = pattern_key or command
+    session_key = get_current_session_key()
+
+    if is_truthy_value(os.getenv("HERMES_YOLO_MODE")) or is_current_session_yolo_enabled() or _get_approval_mode() == "off":
+        return {"approved": True, "message": None}
+
+    if approval_callback is not None:
+        choice = prompt_dangerous_approval(
+            command,
+            description,
+            approval_callback=approval_callback,
+            allow_permanent=allow_permanent,
+        )
+        if choice == "deny":
+            return {
+                "approved": False,
+                "message": "BLOCKED: Permission request denied by user. Do NOT retry.",
+                "pattern_key": key,
+                "description": description,
+            }
+        if choice in {"session", "always"}:
+            approve_session(session_key, key)
+        return {
+            "approved": True,
+            "message": None,
+            "user_approved": True,
+            "description": description,
+            "choice": choice,
+        }
+
+    if _is_gateway_approval_context() or os.getenv("HERMES_EXEC_ASK"):
+        with _lock:
+            notify_cb = _gateway_notify_cbs.get(session_key)
+
+        if notify_cb is None:
+            submit_pending(session_key, {
+                "command": command,
+                "pattern_key": key,
+                "pattern_keys": [key],
+                "description": description,
+            })
+            return {
+                "approved": False,
+                "message": "Approval required, but no gateway notifier is registered.",
+                "status": "approval_required",
+                "command": command,
+                "description": description,
+                "pattern_key": key,
+            }
+
+        approval_data = {
+            "command": command,
+            "pattern_key": key,
+            "pattern_keys": [key],
+            "description": description,
+        }
+        entry = _ApprovalEntry(approval_data)
+        with _lock:
+            _gateway_queues.setdefault(session_key, []).append(entry)
+
+        _fire_approval_hook(
+            "pre_approval_request",
+            command=command,
+            description=description,
+            pattern_key=key,
+            pattern_keys=[key],
+            session_key=session_key,
+            surface="gateway",
+        )
+        try:
+            notify_cb(approval_data)
+        except Exception as exc:
+            logger.warning("Gateway approval notify failed: %s", exc)
+            with _lock:
+                queue = _gateway_queues.get(session_key, [])
+                if entry in queue:
+                    queue.remove(entry)
+                if not queue:
+                    _gateway_queues.pop(session_key, None)
+            return {
+                "approved": False,
+                "message": "BLOCKED: Failed to send approval request to user. Do NOT retry.",
+                "pattern_key": key,
+                "description": description,
+            }
+
+        timeout = _get_approval_config().get("gateway_timeout", 300)
+        try:
+            timeout = int(timeout)
+        except (ValueError, TypeError):
+            timeout = 300
+        resolved = entry.event.wait(timeout=max(timeout, 0))
+
+        with _lock:
+            queue = _gateway_queues.get(session_key, [])
+            if entry in queue:
+                queue.remove(entry)
+            if not queue:
+                _gateway_queues.pop(session_key, None)
+
+        choice = entry.result
+        outcome = "timeout" if not resolved else (choice if choice else "timeout")
+        _fire_approval_hook(
+            "post_approval_response",
+            command=command,
+            description=description,
+            pattern_key=key,
+            pattern_keys=[key],
+            session_key=session_key,
+            surface="gateway",
+            choice=outcome,
+        )
+        if not resolved or choice is None or choice == "deny":
+            reason = "timed out" if not resolved else "denied by user"
+            return {
+                "approved": False,
+                "message": f"BLOCKED: Permission request {reason}. Do NOT retry.",
+                "pattern_key": key,
+                "description": description,
+            }
+        if choice in {"session", "always"}:
+            approve_session(session_key, key)
+        return {
+            "approved": True,
+            "message": None,
+            "user_approved": True,
+            "description": description,
+            "choice": choice,
+        }
+
+    return {
+        "approved": False,
+        "message": "BLOCKED: Permission request needs approval, but this session cannot prompt the user.",
+        "pattern_key": key,
+        "description": description,
+    }
+
+
 # Load permanent allowlist from config on module import
 load_permanent_allowlist()

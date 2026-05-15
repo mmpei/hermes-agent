@@ -12,6 +12,7 @@ Verifies that:
 
 from __future__ import annotations
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -231,6 +232,77 @@ class TestRunConversationCodexPath:
         ):
             agent.run_conversation("hi")
         assert not client_mock.chat.completions.create.called
+
+
+class TestCodexAppServerCwd:
+    def test_session_cwd_wins(self, monkeypatch, fake_session):
+        captured = {}
+        original_init = CodexAppServerSession.__init__
+
+        def capture_init(self, *args, **kwargs):
+            captured["cwd"] = kwargs.get("cwd")
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(CodexAppServerSession, "__init__", capture_init)
+        monkeypatch.setenv("TERMINAL_CWD", "/from/env")
+
+        agent = _make_codex_agent()
+        agent.session_cwd = "/from/session"
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("hi")
+
+        assert captured["cwd"] == os.path.abspath(os.path.expanduser("/from/session"))
+
+    def test_terminal_cwd_env_used_when_session_cwd_missing(self, monkeypatch, fake_session):
+        captured = {}
+        original_init = CodexAppServerSession.__init__
+
+        def capture_init(self, *args, **kwargs):
+            captured["cwd"] = kwargs.get("cwd")
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(CodexAppServerSession, "__init__", capture_init)
+        monkeypatch.setenv("TERMINAL_CWD", "/data/git")
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("hi")
+
+        assert captured["cwd"] == os.path.abspath(os.path.expanduser("/data/git"))
+
+    def test_config_terminal_cwd_used_when_env_missing(self, monkeypatch, fake_session):
+        captured = {}
+        original_init = CodexAppServerSession.__init__
+
+        def capture_init(self, *args, **kwargs):
+            captured["cwd"] = kwargs.get("cwd")
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(CodexAppServerSession, "__init__", capture_init)
+        monkeypatch.delenv("TERMINAL_CWD", raising=False)
+        monkeypatch.delenv("MESSAGING_CWD", raising=False)
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"terminal": {"cwd": "/data/git"}},
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("hi")
+
+        assert captured["cwd"] == os.path.abspath(os.path.expanduser("/data/git"))
+
+    def test_placeholder_values_fall_back_to_messaging_cwd(self, monkeypatch):
+        monkeypatch.setenv("TERMINAL_CWD", ".")
+        monkeypatch.setenv("MESSAGING_CWD", "/from/messaging")
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"terminal": {"cwd": "auto"}},
+        )
+
+        assert run_agent._resolve_codex_app_server_cwd() == os.path.abspath(
+            os.path.expanduser("/from/messaging")
+        )
 
 
 class TestReviewForkApiModeDowngrade:
