@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 
-from agent.codex_skill_injector import inject_relevant_skills_for_codex
+from agent.codex_skill_injector import (
+    inject_relevant_skills_for_codex,
+    inject_selected_skills_for_codex,
+)
 
 
 def test_injects_matching_skill_content(monkeypatch):
@@ -75,6 +78,22 @@ def test_returns_original_message_when_no_skill_matches(monkeypatch):
 
     assert message == "what is 2 plus 2"
     assert selected == []
+
+
+def test_injects_explicitly_selected_skills(monkeypatch):
+    monkeypatch.setattr(
+        "agent.codex_skill_injector._load_skill_for_codex",
+        lambda identifier, **kwargs: f"body for {identifier}",
+    )
+
+    message, selected = inject_selected_skills_for_codex(
+        "继续处理这个",
+        ["skill-market-development-workflow", "skill-market-development-workflow"],
+    )
+
+    assert [s.name for s in selected] == ["skill-market-development-workflow"]
+    assert "body for skill-market-development-workflow" in message
+    assert "<user_request>\n继续处理这个\n</user_request>" in message
 
 
 def test_chinese_coding_keywords_can_select_english_skill(monkeypatch):

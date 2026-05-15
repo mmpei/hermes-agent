@@ -74,6 +74,15 @@ def _make_codex_agent():
     return agent
 
 
+@pytest.fixture(autouse=True)
+def no_codex_skill_preflight(monkeypatch):
+    monkeypatch.setattr(
+        run_agent.AIAgent,
+        "_select_codex_skills_with_hermes",
+        lambda self, **kwargs: [],
+    )
+
+
 class TestApiModeAccepted:
     def test_api_mode_is_codex_app_server(self):
         agent = _make_codex_agent()
@@ -103,6 +112,7 @@ class TestRunConversationCodexPath:
 
     def test_set_repo_binds_existing_directory_without_codex(self, tmp_path, monkeypatch):
         called = False
+        persisted = []
 
         def fake_run_turn(self, user_input: str, **kwargs):
             nonlocal called
@@ -110,6 +120,11 @@ class TestRunConversationCodexPath:
             return TurnResult(final_text="should not run")
 
         monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            run_agent,
+            "_persist_codex_repo_root",
+            lambda path: persisted.append(path) or True,
+        )
         agent = _make_codex_agent()
         agent._codex_repo_root = None
 
@@ -118,12 +133,43 @@ class TestRunConversationCodexPath:
 
         assert called is False
         assert agent._codex_repo_root == str(tmp_path.resolve())
+        assert persisted == [str(tmp_path.resolve())]
         assert result["api_calls"] == 0
         assert result["final_response"] == f"已设置当前 Session repo: {tmp_path.resolve()}"
+
+    def test_missing_memory_repo_restores_from_config(self, tmp_path, monkeypatch):
+        captured = {}
+
+        def fake_init(self, **kwargs):
+            captured["cwd"] = kwargs.get("cwd")
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            return TurnResult(final_text="ok")
+
+        monkeypatch.setattr(CodexAppServerSession, "__init__", fake_init)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread-stub-1"
+        )
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            run_agent,
+            "_load_codex_repo_root_from_config",
+            lambda: str(tmp_path.resolve()),
+        )
+        agent = _make_codex_agent()
+        agent._codex_repo_root = None
+
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation("hello there")
+
+        assert captured["cwd"] == str(tmp_path.resolve())
+        assert agent._codex_repo_root == str(tmp_path.resolve())
+        assert result["final_response"] == "ok"
 
     def test_set_repo_rejects_missing_directory(self, tmp_path, monkeypatch):
         missing = tmp_path / "missing"
         called = False
+        persisted = []
 
         def fake_run_turn(self, user_input: str, **kwargs):
             nonlocal called
@@ -131,6 +177,11 @@ class TestRunConversationCodexPath:
             return TurnResult(final_text="should not run")
 
         monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            run_agent,
+            "_persist_codex_repo_root",
+            lambda path: persisted.append(path) or True,
+        )
         agent = _make_codex_agent()
         agent._codex_repo_root = None
 
@@ -139,6 +190,7 @@ class TestRunConversationCodexPath:
 
         assert called is False
         assert getattr(agent, "_codex_repo_root", None) is None
+        assert persisted == []
         assert result["api_calls"] == 0
         assert f"目录不存在: {missing}" in result["final_response"]
 
@@ -446,6 +498,156 @@ class TestRunConversationCodexPath:
         assert f"repo_root: {os.getcwd()}" in captured["user_input"]
         assert "Do not repeat broad reconnaissance" in captured["user_input"]
         assert result["codex_injected_skills"] == ["deploy-helper"]
+
+    def test_hermes_preflight_selected_skills_are_injected(self, monkeypatch):
+        captured = {}
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            captured["user_input"] = user_input
+            return TurnResult(
+                final_text="done",
+                projected_messages=[{"role": "assistant", "content": "done"}],
+                tool_iterations=0,
+                interrupted=False,
+                error=None,
+                turn_id="turn-stub-1",
+                thread_id="thread-stub-1",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread-stub-1"
+        )
+        monkeypatch.setattr(
+            run_agent.AIAgent,
+            "_select_codex_skills_with_hermes",
+            lambda self, **kwargs: ["skill-market-development-workflow"],
+        )
+        monkeypatch.setattr(
+            "agent.codex_skill_injector._load_skill_for_codex",
+            lambda identifier, **kwargs: f"skill body for {identifier}",
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation("继续处理这个")
+
+        assert "skill body for skill-market-development-workflow" in captured["user_input"]
+        assert "<user_request>\n继续处理这个\n</user_request>" in captured["user_input"]
+        assert result["codex_injected_skills"] == ["skill-market-development-workflow"]
+
+    def test_new_codex_thread_gets_handoff_context_once(self, monkeypatch):
+        captured = []
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            captured.append(user_input)
+            return TurnResult(
+                final_text="done",
+                projected_messages=[{"role": "assistant", "content": "done"}],
+                tool_iterations=0,
+                interrupted=False,
+                error=None,
+                turn_id=f"turn-stub-{len(captured)}",
+                thread_id="thread-stub-1",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread-stub-1"
+        )
+
+        agent = _make_codex_agent()
+        history = [
+            {"role": "user", "content": "start the full local service chain"},
+            {"role": "assistant", "content": "Services are running on ports 3000 and 3001."},
+        ]
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("check again", conversation_history=history)
+            agent.run_conversation("check one more time", conversation_history=history)
+
+        assert "<hermes_handoff_context>" in captured[0]
+        assert "repo_root:" in captured[0]
+        assert "Services are running on ports 3000 and 3001." in captured[0]
+        assert "<hermes_handoff_context>" not in captured[1]
+
+    def test_codex_skills_are_not_reinjected_for_same_thread(self, monkeypatch):
+        captured = []
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            captured.append(user_input)
+            return TurnResult(
+                final_text="done",
+                projected_messages=[{"role": "assistant", "content": "done"}],
+                tool_iterations=0,
+                interrupted=False,
+                error=None,
+                turn_id=f"turn-stub-{len(captured)}",
+                thread_id="thread-stub-1",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread-stub-1"
+        )
+        monkeypatch.setattr(
+            run_agent.AIAgent,
+            "_select_codex_skills_with_hermes",
+            lambda self, **kwargs: ["skill-market-development-workflow"],
+        )
+        monkeypatch.setattr(
+            "agent.codex_skill_injector._load_skill_for_codex",
+            lambda identifier, **kwargs: f"skill body for {identifier}",
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            first = agent.run_conversation("first")
+            second = agent.run_conversation("second")
+
+        assert "skill body for skill-market-development-workflow" in captured[0]
+        assert "skill body for skill-market-development-workflow" not in captured[1]
+        assert first["codex_injected_skills"] == ["skill-market-development-workflow"]
+        assert second["codex_injected_skills"] == []
+
+    def test_codex_skills_reinject_after_thread_changes(self, monkeypatch):
+        captured = []
+        thread_ids = iter(["thread-stub-1", "thread-stub-2"])
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            captured.append(user_input)
+            return TurnResult(
+                final_text="done",
+                projected_messages=[{"role": "assistant", "content": "done"}],
+                tool_iterations=0,
+                interrupted=False,
+                error=None,
+                turn_id=f"turn-stub-{len(captured)}",
+                thread_id=f"thread-stub-{len(captured)}",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession,
+            "ensure_started",
+            lambda self: next(thread_ids),
+        )
+        monkeypatch.setattr(
+            run_agent.AIAgent,
+            "_select_codex_skills_with_hermes",
+            lambda self, **kwargs: ["skill-market-development-workflow"],
+        )
+        monkeypatch.setattr(
+            "agent.codex_skill_injector._load_skill_for_codex",
+            lambda identifier, **kwargs: f"skill body for {identifier}",
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("first")
+            agent.run_conversation("second")
+
+        assert "skill body for skill-market-development-workflow" in captured[0]
+        assert "skill body for skill-market-development-workflow" in captured[1]
 
     def test_codex_turn_announces_current_repo(self, fake_session):
         interim = []

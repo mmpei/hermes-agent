@@ -440,6 +440,12 @@ DEFAULT_CONFIG = {
     "fallback_providers": [],
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
+    "codex": {
+        # Default repository root for the Codex app-server runtime. The
+        # gateway can update this dynamically when the user sends
+        # "设置 repo 为 <path>".
+        "repo_root": "",
+    },
     "agent": {
         "max_turns": 90,
         # Inactivity timeout for gateway agent execution (seconds).

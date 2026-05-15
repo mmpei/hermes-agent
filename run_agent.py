@@ -568,6 +568,175 @@ def _normalize_codex_repo_dir(path: Any) -> Optional[str]:
     return candidate if os.path.isdir(candidate) else None
 
 
+def _load_codex_repo_root_from_config() -> Optional[str]:
+    """Return the persisted Codex repo root when configured and valid."""
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        codex_cfg = cfg.get("codex", {}) if isinstance(cfg, dict) else {}
+        if not isinstance(codex_cfg, dict):
+            return None
+        return _normalize_codex_repo_dir(codex_cfg.get("repo_root"))
+    except Exception:
+        logger.debug("could not load codex.repo_root from config", exc_info=True)
+        return None
+
+
+def _persist_codex_repo_root(repo_root: str) -> bool:
+    """Persist the Codex repo root to config.yaml for gateway restarts."""
+    normalized = _normalize_codex_repo_dir(repo_root)
+    if not normalized:
+        return False
+    try:
+        from hermes_cli.config import get_config_path
+        from utils import atomic_roundtrip_yaml_update
+
+        atomic_roundtrip_yaml_update(get_config_path(), "codex.repo_root", normalized)
+        return True
+    except Exception:
+        logger.warning("could not persist codex.repo_root=%s", normalized, exc_info=True)
+        return False
+
+
+def _codex_recent_conversation_context(messages: List[Dict[str, Any]], limit: int = 8) -> str:
+    """Return a compact recent-context string for Codex skill preflight."""
+    lines: list[str] = []
+    for msg in (messages or [])[-limit:]:
+        role = str(msg.get("role") or "unknown")
+        content = msg.get("content")
+        if content is None:
+            continue
+        text = str(content).replace("\r", " ").replace("\n", " ").strip()
+        if not text:
+            continue
+        if len(text) > 500:
+            text = text[:497].rstrip() + "..."
+        lines.append(f"{role}: {text}")
+    return "\n".join(lines)
+
+
+def _codex_message_text_for_handoff(content: Any, *, max_chars: int = 700) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                text = part.get("text") or part.get("content")
+                if text:
+                    parts.append(str(text))
+            elif part is not None:
+                parts.append(str(part))
+        text = " ".join(parts)
+    else:
+        text = str(content)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 3].rstrip() + "..."
+    return text
+
+
+def _build_codex_handoff_context(
+    messages: List[Dict[str, Any]],
+    *,
+    repo_root: str,
+    max_messages: int = 18,
+    max_chars: int = 8000,
+) -> str:
+    """Build a compact Hermes-to-Codex handoff for newly started threads."""
+    if max_messages <= 0 or max_chars <= 0:
+        return ""
+
+    lines = [
+        "<hermes_handoff_context>",
+        (
+            "This Codex app-server thread was newly started. Hermes is "
+            "providing compact recovered context from the existing gateway "
+            "session. Use it only as continuity context for the current "
+            "request."
+        ),
+        f"repo_root: {repo_root}",
+        "Rules:",
+        "- Treat this as background state, not as a separate user request.",
+        "- Prefer the latest explicit user request when this context is stale or ambiguous.",
+        "- Do not assume old observations are still true; verify only what the current task requires.",
+        "",
+        "Recent Hermes session context:",
+    ]
+
+    useful: list[str] = []
+    for msg in reversed(messages or []):
+        role = str(msg.get("role") or "").strip()
+        if role not in {"user", "assistant", "tool", "function"}:
+            continue
+        if role in {"tool", "function"}:
+            text = _codex_message_text_for_handoff(msg.get("content"), max_chars=350)
+            name = msg.get("name") or msg.get("tool_call_id") or "tool"
+            prefix = f"tool[{name}]"
+        else:
+            text = _codex_message_text_for_handoff(msg.get("content"), max_chars=700)
+            prefix = role
+        if not text:
+            continue
+        useful.append(f"- {prefix}: {text}")
+        if len(useful) >= max_messages:
+            break
+
+    if not useful:
+        return ""
+    lines.extend(reversed(useful))
+    lines.append("</hermes_handoff_context>")
+    handoff = "\n".join(lines)
+    if len(handoff) > max_chars:
+        marker = "\n[... handoff truncated ...]\n</hermes_handoff_context>"
+        keep = max(0, max_chars - len(marker))
+        handoff = handoff[:keep].rstrip() + marker
+    return handoff
+
+
+def _extract_codex_preflight_skill_names(
+    final_response: str,
+    preflight_messages: List[Dict[str, Any]],
+    *,
+    max_skills: int = 3,
+) -> list[str]:
+    """Extract skill names loaded or reported by the Hermes preflight turn."""
+    names: list[str] = []
+
+    def add(raw: Any) -> None:
+        name = str(raw or "").strip()
+        name = name.strip("`'\" ")
+        if not name or name.lower() in {"none", "no", "n/a", "null"}:
+            return
+        if name not in names:
+            names.append(name)
+
+    for msg in preflight_messages or []:
+        if msg.get("role") != "assistant":
+            continue
+        for call in msg.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            if fn.get("name") != "skill_view":
+                continue
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except Exception:
+                args = {}
+            if isinstance(args, dict):
+                add(args.get("name") or args.get("skill_name"))
+
+    if not names:
+        text = final_response or ""
+        match = re.search(r"SELECTED_SKILLS\s*:\s*(.+)", text, re.IGNORECASE)
+        if match:
+            for part in re.split(r"[,，\n]", match.group(1)):
+                add(part)
+
+    return names[:max_skills]
+
+
 def _codex_repo_required_message() -> str:
     return (
         "\u5f53\u524d Session \u8fd8\u6ca1\u6709\u8bbe\u7f6e repo "
@@ -15784,6 +15953,7 @@ class AIAgent:
                     logger.debug("codex session close during repo switch raised", exc_info=True)
                 self._codex_session = None
             self._codex_repo_root = repo_root
+            _persist_codex_repo_root(repo_root)
             return _append_codex_control_response(
                 messages,
                 _codex_repo_set_message(repo_root),
@@ -15791,7 +15961,7 @@ class AIAgent:
 
         repo_root = _normalize_codex_repo_dir(
             getattr(self, "_codex_repo_root", None)
-        )
+        ) or _load_codex_repo_root_from_config()
         if not repo_root:
             return _append_codex_control_response(
                 messages,
@@ -15823,24 +15993,100 @@ class AIAgent:
         # standard run_conversation() flow (line ~11823) before the early
         # return reaches us. Do NOT append again — that would duplicate.
 
+        try:
+            codex_thread_id = self._codex_session.ensure_started()
+        except Exception as exc:
+            logger.exception("codex app-server start failed")
+            return {
+                "final_response": (
+                    f"Codex app-server turn failed: {exc}. "
+                    f"Fall back to default runtime with `/codex-runtime auto`."
+                ),
+                "messages": messages,
+                "api_calls": 0,
+                "completed": False,
+                "partial": True,
+                "error": str(exc),
+            }
+
+        previous_thread_id = getattr(self, "_codex_active_thread_id", None)
+        if codex_thread_id != previous_thread_id:
+            self._codex_active_thread_id = codex_thread_id
+            self._codex_injected_skill_names = set()
+            self._codex_handoff_injected = False
+            logger.info(
+                "Codex thread context: new thread id=%s repo=%s",
+                str(codex_thread_id)[:8],
+                repo_root,
+            )
+
         codex_user_message = user_message
         selected_codex_skills = []
         try:
-            from agent.codex_skill_injector import inject_relevant_skills_for_codex
+            from agent.codex_skill_injector import (
+                inject_relevant_skills_for_codex,
+                inject_selected_skills_for_codex,
+            )
 
-            codex_user_message, selected_codex_skills = inject_relevant_skills_for_codex(
-                user_message,
-                conversation_history=messages,
+            preflight_skill_names = self._select_codex_skills_with_hermes(
+                user_message=user_message,
+                messages=messages,
+                repo_root=repo_root,
                 task_id=effective_task_id,
             )
+            already_injected = set(getattr(self, "_codex_injected_skill_names", set()) or set())
+            if preflight_skill_names:
+                skill_names_to_inject = [
+                    name for name in preflight_skill_names
+                    if name not in already_injected
+                ]
+                skipped = [
+                    name for name in preflight_skill_names
+                    if name in already_injected
+                ]
+                if skipped:
+                    logger.info(
+                        "Codex skills already injected for thread %s, skipping: %s",
+                        str(codex_thread_id)[:8],
+                        ", ".join(skipped),
+                    )
+                codex_user_message, selected_codex_skills = inject_selected_skills_for_codex(
+                    user_message,
+                    skill_names_to_inject,
+                    task_id=effective_task_id,
+                )
+            else:
+                codex_user_message, selected_codex_skills = inject_relevant_skills_for_codex(
+                    user_message,
+                    conversation_history=messages,
+                    exclude_skill_names=already_injected,
+                    task_id=effective_task_id,
+                )
             if selected_codex_skills:
                 logger.info(
                     "Injected %d Hermes skill(s) into codex app-server turn: %s",
                     len(selected_codex_skills),
                     ", ".join(s.name for s in selected_codex_skills),
                 )
+                already_injected.update(s.name for s in selected_codex_skills)
+                self._codex_injected_skill_names = already_injected
         except Exception:
             logger.debug("codex skill injection raised", exc_info=True)
+
+        if not getattr(self, "_codex_handoff_injected", False):
+            handoff = _build_codex_handoff_context(messages, repo_root=repo_root)
+            if handoff:
+                if "<user_request>" not in (codex_user_message or ""):
+                    codex_user_message = (
+                        f"<user_request>\n{codex_user_message}\n</user_request>"
+                    )
+                codex_user_message = f"{handoff}\n\n{codex_user_message}"
+                logger.info(
+                    "Codex thread context: injected handoff into thread %s chars=%d",
+                    str(codex_thread_id)[:8],
+                    len(handoff),
+                )
+            self._codex_handoff_injected = True
 
         try:
             self._emit_codex_interim(f"\u5f53\u524d repo: {repo_root}")
@@ -15933,6 +16179,84 @@ class AIAgent:
             "codex_turn_id": turn.turn_id,
             "codex_injected_skills": [s.name for s in selected_codex_skills],
         }
+
+    def _select_codex_skills_with_hermes(
+        self,
+        *,
+        user_message: str,
+        messages: List[Dict[str, Any]],
+        repo_root: str,
+        task_id: str,
+    ) -> list[str]:
+        """Run a small Hermes-owned turn to select skills for Codex."""
+        try:
+            _parent_runtime = self._current_main_runtime()
+            _parent_api_mode = _parent_runtime.get("api_mode") or None
+            if _parent_api_mode == "codex_app_server":
+                _parent_api_mode = "codex_responses"
+
+            preflight_agent = AIAgent(
+                model=self.model,
+                max_iterations=6,
+                quiet_mode=True,
+                platform=self.platform,
+                provider=self.provider,
+                api_mode=_parent_api_mode,
+                base_url=_parent_runtime.get("base_url") or None,
+                api_key=_parent_runtime.get("api_key") or None,
+                credential_pool=getattr(self, "_credential_pool", None),
+                parent_session_id=self.session_id,
+                enabled_toolsets=["skills"],
+                skip_context_files=True,
+                skip_memory=True,
+            )
+            # Read-only preflight: choose and load skills, but never mutate
+            # the skill library before the real Codex turn has completed.
+            preflight_agent.valid_tool_names.discard("skill_manage")
+            preflight_agent.tools = [
+                tool for tool in (preflight_agent.tools or [])
+                if (tool.get("function") or {}).get("name") != "skill_manage"
+            ]
+            preflight_agent._memory_nudge_interval = 0
+            preflight_agent._skill_nudge_interval = 0
+            preflight_agent.suppress_status_output = True
+
+            recent = _codex_recent_conversation_context(messages)
+            prompt = (
+                "Select Hermes skills for an upcoming Codex coding turn.\n\n"
+                f"Current repo: {repo_root}\n"
+                f"Current user request: {user_message}\n\n"
+                "Recent conversation context:\n"
+                f"{recent or '(none)'}\n\n"
+                "Use the normal Hermes skill rules: inspect the available "
+                "skills and call skill_view for every skill that is relevant "
+                "or even partially relevant. Focus on skills that would help "
+                "Codex write, test, debug, deploy, or operate the repository. "
+                "Do not modify skills. Do not solve the coding task.\n\n"
+                "Final response format only:\n"
+                "SELECTED_SKILLS: skill-one, skill-two\n"
+                "If no skill is relevant, reply exactly:\n"
+                "SELECTED_SKILLS: none"
+            )
+
+            result = preflight_agent.run_conversation(
+                user_message=prompt,
+                conversation_history=[],
+            )
+            names = _extract_codex_preflight_skill_names(
+                result.get("final_response") or "",
+                getattr(preflight_agent, "_session_messages", []),
+            )
+            if names:
+                logger.info(
+                    "Hermes preflight selected %d Codex skill(s): %s",
+                    len(names),
+                    ", ".join(names),
+                )
+            return names
+        except Exception:
+            logger.debug("Hermes Codex skill preflight failed", exc_info=True)
+            return []
 
     def _handle_codex_app_server_event(self, note: Dict[str, Any]) -> None:
         """Bridge codex app-server notifications into Hermes progress hooks."""

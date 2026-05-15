@@ -91,6 +91,7 @@ def inject_relevant_skills_for_codex(
     *,
     conversation_history: list[dict[str, Any]] | None = None,
     task_id: str | None = None,
+    exclude_skill_names: Iterable[str] | None = None,
     max_skills: int = _DEFAULT_MAX_SKILLS,
     max_chars_per_skill: int = _DEFAULT_MAX_CHARS_PER_SKILL,
     max_total_chars: int = _DEFAULT_MAX_TOTAL_CHARS,
@@ -120,7 +121,11 @@ def inject_relevant_skills_for_codex(
 
         loaded: list[SelectedCodexSkill] = []
         total = 0
+        excluded = {str(name or "").strip() for name in (exclude_skill_names or [])}
         for meta, score in selected:
+            skill_name = str(meta.get("name") or meta["identifier"])
+            if skill_name in excluded or str(meta["identifier"]) in excluded:
+                continue
             remaining = max_total_chars - total
             if remaining <= 0:
                 break
@@ -135,7 +140,7 @@ def inject_relevant_skills_for_codex(
             total += len(content)
             loaded.append(
                 SelectedCodexSkill(
-                    name=str(meta.get("name") or meta["identifier"]),
+                    name=skill_name,
                     score=score,
                     content=content,
                 )
@@ -149,6 +154,56 @@ def inject_relevant_skills_for_codex(
     except Exception:
         logger.debug("Codex skill injection failed", exc_info=True)
         return message, []
+
+
+def inject_selected_skills_for_codex(
+    user_message: str,
+    skill_names: Iterable[str],
+    *,
+    task_id: str | None = None,
+    max_skills: int = _DEFAULT_MAX_SKILLS,
+    max_chars_per_skill: int = _DEFAULT_MAX_CHARS_PER_SKILL,
+    max_total_chars: int = _DEFAULT_MAX_TOTAL_CHARS,
+) -> tuple[str, list[SelectedCodexSkill]]:
+    """Inject explicit Hermes-selected skills into a Codex turn.
+
+    This is used when Hermes has already run its normal skill-selection logic
+    in a small preflight turn. The deterministic scorer remains the fallback
+    for cases where the preflight cannot run or selects nothing.
+    """
+    message = user_message or ""
+    if max_skills <= 0 or max_total_chars <= 0:
+        return message, []
+
+    loaded: list[SelectedCodexSkill] = []
+    total = 0
+    seen: set[str] = set()
+    for raw_name in skill_names or []:
+        name = str(raw_name or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if len(loaded) >= max_skills:
+            break
+        remaining = max_total_chars - total
+        if remaining <= 0:
+            break
+        content_limit = max(0, min(max_chars_per_skill, remaining))
+        content = _load_skill_for_codex(
+            name,
+            task_id=task_id,
+            max_chars=content_limit,
+        )
+        if not content:
+            continue
+        total += len(content)
+        loaded.append(SelectedCodexSkill(name=name, score=1000, content=content))
+
+    if not loaded:
+        return message, []
+
+    prefix = _format_codex_skill_prefix(loaded)
+    return f"{prefix}\n\n<user_request>\n{message}\n</user_request>", loaded
 
 
 def _list_skill_candidates() -> list[dict[str, Any]]:
