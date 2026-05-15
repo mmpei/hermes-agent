@@ -13,6 +13,7 @@ Verifies that:
 from __future__ import annotations
 
 import os
+import re
 from unittest.mock import patch
 
 import pytest
@@ -21,21 +22,27 @@ import run_agent
 from agent.transports.codex_app_server_session import CodexAppServerSession, TurnResult
 
 
+def _extract_user_request(user_input: str) -> str:
+    match = re.search(r"<user_request>\n?(.*?)\n?</user_request>", user_input, re.S)
+    return match.group(1) if match else user_input
+
+
 @pytest.fixture
 def fake_session(monkeypatch):
     """Replace CodexAppServerSession with a stub that returns a fixed
     TurnResult, so we can drive AIAgent without spawning real codex."""
 
     def fake_run_turn(self, user_input: str, **kwargs):
+        user_request = _extract_user_request(user_input)
         return TurnResult(
-            final_text=f"echo: {user_input}",
+            final_text=f"echo: {user_request}",
             projected_messages=[
                 {"role": "assistant", "content": None,
                  "tool_calls": [{"id": "exec_1", "type": "function",
                                  "function": {"name": "exec_command",
                                               "arguments": "{}"}}]},
                 {"role": "tool", "tool_call_id": "exec_1", "content": "ok"},
-                {"role": "assistant", "content": f"echo: {user_input}"},
+                {"role": "assistant", "content": f"echo: {user_request}"},
             ],
             tool_iterations=1,
             interrupted=False,
@@ -54,7 +61,7 @@ def _make_codex_agent():
     """Construct an AIAgent in codex_app_server mode without contacting any
     real provider. We pass api_mode explicitly so the constructor takes the
     fast path for direct credentials."""
-    return run_agent.AIAgent(
+    agent = run_agent.AIAgent(
         api_key="stub",
         base_url="https://stub.invalid",
         provider="openai",
@@ -63,6 +70,8 @@ def _make_codex_agent():
         skip_context_files=True,
         skip_memory=True,
     )
+    agent._codex_repo_root = os.getcwd()
+    return agent
 
 
 class TestApiModeAccepted:
@@ -72,6 +81,67 @@ class TestApiModeAccepted:
 
 
 class TestRunConversationCodexPath:
+    def test_missing_repo_prompts_for_repo_without_starting_codex(self, monkeypatch):
+        called = False
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            nonlocal called
+            called = True
+            return TurnResult(final_text="should not run")
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        agent = _make_codex_agent()
+        agent._codex_repo_root = None
+
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation("hello there")
+
+        assert called is False
+        assert result["api_calls"] == 0
+        assert result["completed"] is True
+        assert "还没有设置 repo 目录" in result["final_response"]
+
+    def test_set_repo_binds_existing_directory_without_codex(self, tmp_path, monkeypatch):
+        called = False
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            nonlocal called
+            called = True
+            return TurnResult(final_text="should not run")
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        agent = _make_codex_agent()
+        agent._codex_repo_root = None
+
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation(f"设置 repo 为 {tmp_path}")
+
+        assert called is False
+        assert agent._codex_repo_root == str(tmp_path.resolve())
+        assert result["api_calls"] == 0
+        assert result["final_response"] == f"已设置当前 Session repo: {tmp_path.resolve()}"
+
+    def test_set_repo_rejects_missing_directory(self, tmp_path, monkeypatch):
+        missing = tmp_path / "missing"
+        called = False
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            nonlocal called
+            called = True
+            return TurnResult(final_text="should not run")
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        agent = _make_codex_agent()
+        agent._codex_repo_root = None
+
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation(f"repo {missing}")
+
+        assert called is False
+        assert getattr(agent, "_codex_repo_root", None) is None
+        assert result["api_calls"] == 0
+        assert f"目录不存在: {missing}" in result["final_response"]
+
     def test_run_conversation_returns_codex_shape(self, fake_session):
         agent = _make_codex_agent()
         # No background review fork during tests
@@ -158,10 +228,11 @@ class TestRunConversationCodexPath:
         # Make the fake session report 10 tool iterations in one turn
         # (matching the default skill threshold).
         def fake_run_turn(self, user_input: str, **kwargs):
+            user_request = _extract_user_request(user_input)
             return TurnResult(
-                final_text=f"echo: {user_input}",
+                final_text=f"echo: {user_request}",
                 projected_messages=[
-                    {"role": "assistant", "content": f"echo: {user_input}"},
+                    {"role": "assistant", "content": f"echo: {user_request}"},
                 ],
                 tool_iterations=10,
                 turn_id="t1", thread_id="th1",
@@ -370,11 +441,56 @@ class TestRunConversationCodexPath:
 
         assert "deploy helper body" in captured["user_input"]
         assert "<user_request>\ndeploy it\n</user_request>" in captured["user_input"]
+        assert "<hermes_codex_runtime_guidance>" in captured["user_input"]
+        assert "<hermes_workspace_context>" in captured["user_input"]
+        assert f"repo_root: {os.getcwd()}" in captured["user_input"]
+        assert "Do not repeat broad reconnaissance" in captured["user_input"]
         assert result["codex_injected_skills"] == ["deploy-helper"]
+
+    def test_codex_turn_announces_current_repo(self, fake_session):
+        interim = []
+        agent = _make_codex_agent()
+        agent.interim_assistant_callback = (
+            lambda text, *, already_streamed=False: interim.append(text)
+        )
+
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("hi")
+
+        assert interim[0] == f"当前 repo: {os.getcwd()}"
+
+    def test_codex_turn_timeout_defaults_to_3600(self, monkeypatch):
+        captured = {}
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            captured.update(kwargs)
+            return TurnResult(
+                final_text="done",
+                projected_messages=[{"role": "assistant", "content": "done"}],
+                interrupted=False,
+                error=None,
+                turn_id="turn-stub-1",
+                thread_id="thread-stub-1",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread-stub-1"
+        )
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"agent": {"codex_app_server_turn_timeout": 3600}},
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            agent.run_conversation("hi")
+
+        assert captured["turn_timeout"] == 3600.0
 
 
 class TestCodexAppServerCwd:
-    def test_session_cwd_wins(self, monkeypatch, fake_session):
+    def test_bound_repo_wins_over_session_and_terminal_cwd(self, monkeypatch, fake_session, tmp_path):
         captured = {}
         original_init = CodexAppServerSession.__init__
 
@@ -386,13 +502,14 @@ class TestCodexAppServerCwd:
         monkeypatch.setenv("TERMINAL_CWD", "/from/env")
 
         agent = _make_codex_agent()
+        agent._codex_repo_root = str(tmp_path)
         agent.session_cwd = "/from/session"
         with patch.object(agent, "_spawn_background_review", return_value=None):
             agent.run_conversation("hi")
 
-        assert captured["cwd"] == os.path.abspath(os.path.expanduser("/from/session"))
+        assert captured["cwd"] == str(tmp_path.resolve())
 
-    def test_terminal_cwd_env_used_when_session_cwd_missing(self, monkeypatch, fake_session):
+    def test_bound_repo_wins_over_terminal_cwd(self, monkeypatch, fake_session, tmp_path):
         captured = {}
         original_init = CodexAppServerSession.__init__
 
@@ -404,12 +521,13 @@ class TestCodexAppServerCwd:
         monkeypatch.setenv("TERMINAL_CWD", "/data/git")
 
         agent = _make_codex_agent()
+        agent._codex_repo_root = str(tmp_path)
         with patch.object(agent, "_spawn_background_review", return_value=None):
             agent.run_conversation("hi")
 
-        assert captured["cwd"] == os.path.abspath(os.path.expanduser("/data/git"))
+        assert captured["cwd"] == str(tmp_path.resolve())
 
-    def test_config_terminal_cwd_used_when_env_missing(self, monkeypatch, fake_session):
+    def test_config_terminal_cwd_is_not_used_without_repo_binding(self, monkeypatch, fake_session):
         captured = {}
         original_init = CodexAppServerSession.__init__
 
@@ -426,10 +544,12 @@ class TestCodexAppServerCwd:
         )
 
         agent = _make_codex_agent()
+        agent._codex_repo_root = None
         with patch.object(agent, "_spawn_background_review", return_value=None):
-            agent.run_conversation("hi")
+            result = agent.run_conversation("hi")
 
-        assert captured["cwd"] == os.path.abspath(os.path.expanduser("/data/git"))
+        assert captured == {}
+        assert "还没有设置 repo 目录" in result["final_response"]
 
     def test_placeholder_values_fall_back_to_messaging_cwd(self, monkeypatch):
         monkeypatch.setenv("TERMINAL_CWD", ".")

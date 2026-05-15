@@ -176,3 +176,38 @@ def test_skill_name_is_json_escaped(monkeypatch):
     escaped = json.dumps('deploy"helper', ensure_ascii=False)
 
     assert f"<skill name={escaped}" in message
+
+
+def test_generic_continue_does_not_inherit_unrelated_history(monkeypatch):
+    monkeypatch.setattr(
+        "agent.codex_skill_injector._list_skill_candidates",
+        lambda: [
+            {
+                "identifier": "songwriting-and-ai-music",
+                "name": "songwriting-and-ai-music",
+                "description": "Compose songs and generate music.",
+                "category": "creative",
+                "tags": ["music"],
+            },
+            {
+                "identifier": "kanban-orchestrator",
+                "name": "kanban-orchestrator",
+                "description": "Coordinate kanban workers.",
+                "category": "productivity",
+                "tags": ["kanban"],
+            },
+        ],
+    )
+
+    history = [
+        {"role": "assistant", "content": "Use songwriting and kanban skills."},
+        {"role": "user", "content": "old unrelated request"},
+    ]
+
+    message, selected = inject_relevant_skills_for_codex(
+        "继续 服务现在异常的。",
+        conversation_history=history,
+    )
+
+    assert message == "继续 服务现在异常的。"
+    assert selected == []

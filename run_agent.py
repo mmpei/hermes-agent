@@ -510,6 +510,132 @@ def _resolve_codex_app_server_cwd(session_cwd: Any = None) -> str:
     return os.getcwd()
 
 
+def _resolve_codex_app_server_turn_timeout(default: float = 3600.0) -> float:
+    """Resolve the per-turn wall-clock timeout for Codex app-server."""
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        agent_cfg = cfg.get("agent") or {}
+        if isinstance(agent_cfg, dict):
+            value = agent_cfg.get("codex_app_server_turn_timeout")
+            if value is not None:
+                timeout = float(value)
+                if timeout > 0:
+                    return timeout
+    except Exception:
+        logger.debug(
+            "could not load agent.codex_app_server_turn_timeout",
+            exc_info=True,
+        )
+    return float(default)
+
+
+_CODEX_REPO_SET_RE = re.compile(
+    r"""
+    ^\s*
+    (?:
+        /?repo
+        | set\s+repo(?:\s+(?:to|=))?
+        | switch\s+repo\s+(?:to\s+)?
+        | \u8bbe\u7f6e\s*(?:repo|\u4ed3\u5e93|\u4ee3\u7801\u4ed3\u5e93)\s*(?:\u4e3a|\u5230|=|:)?
+        | \u5207\u6362\s*(?:repo|\u4ed3\u5e93|\u4ee3\u7801\u4ed3\u5e93)\s*(?:\u5230|\u4e3a|=|:)?
+    )
+    \s+
+    (?P<path>.+?)
+    \s*$
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _extract_codex_repo_set_path(user_message: str) -> Optional[str]:
+    """Return an explicitly requested Codex repo directory, if present."""
+    match = _CODEX_REPO_SET_RE.match(str(user_message or ""))
+    if not match:
+        return None
+    path = match.group("path").strip()
+    path = path.strip("\"'`")
+    path = path.rstrip(".,;")
+    return path or None
+
+
+def _normalize_codex_repo_dir(path: Any) -> Optional[str]:
+    """Normalize a repo directory and require only that it exists."""
+    if not path:
+        return None
+    candidate = os.path.abspath(os.path.expanduser(str(path).strip()))
+    return candidate if os.path.isdir(candidate) else None
+
+
+def _codex_repo_required_message() -> str:
+    return (
+        "\u5f53\u524d Session \u8fd8\u6ca1\u6709\u8bbe\u7f6e repo "
+        "\u76ee\u5f55\u3002\u8bf7\u5148\u53d1\u9001\uff1a\n"
+        "\u8bbe\u7f6e repo \u4e3a /data/git/skill-market"
+    )
+
+
+def _codex_repo_missing_message(path: str) -> str:
+    return (
+        f"\u76ee\u5f55\u4e0d\u5b58\u5728: {path}\n"
+        "\u8bf7\u91cd\u65b0\u8bbe\u7f6e repo \u76ee\u5f55\u3002"
+    )
+
+
+def _codex_repo_set_message(repo_root: str) -> str:
+    return f"\u5df2\u8bbe\u7f6e\u5f53\u524d Session repo: {repo_root}"
+
+
+def _append_codex_control_response(messages: List[Dict[str, Any]], text: str) -> Dict[str, Any]:
+    messages.append({"role": "assistant", "content": text})
+    return {
+        "final_response": text,
+        "messages": messages,
+        "api_calls": 0,
+        "completed": True,
+        "partial": False,
+        "error": None,
+    }
+
+
+def _wrap_codex_app_server_user_message(user_message: str, repo_root: str = None) -> str:
+    """Add Hermes-specific runtime guidance for Codex app-server turns."""
+    guidance = (
+        "<hermes_codex_runtime_guidance>\n"
+        "You are running inside a persistent Codex app-server workspace managed "
+        "by Hermes. Keep repository/environment discovery proportional to the "
+        "request.\n"
+        "- Do not repeat broad reconnaissance already established in this "
+        "session, such as full tree scans, package manifest reads, or AGENTS.md "
+        "reads, unless the user asks, a command fails, or the relevant files may "
+        "have changed.\n"
+        "- Prefer targeted checks over repeated `ls`, `find`, `rg --files`, "
+        "`cat package.json`, `.env` existence checks, or process/port listings.\n"
+        "- For service work, reuse known start/test commands when available and "
+        "report only material state changes, failures, and final status.\n"
+        "- Before editing, still check the specific files you will touch and "
+        "avoid overwriting user changes.\n"
+        "</hermes_codex_runtime_guidance>"
+    )
+    workspace_context = ""
+    if repo_root:
+        workspace_context = (
+            "\n\n<hermes_workspace_context>\n"
+            f"repo_root: {repo_root}\n"
+            "Rule: Work inside this repo directory. Do not scan /data/git or "
+            "sibling repositories unless the user explicitly asks to switch "
+            "or inspect them.\n"
+            "</hermes_workspace_context>"
+        )
+    message = user_message or ""
+    if message.lstrip().startswith("<hermes_codex_runtime_guidance>"):
+        return message
+    if "<user_request>" not in message:
+        message = f"<user_request>\n{message}\n</user_request>"
+    return f"{guidance}{workspace_context}\n\n{message}"
+
+
 
 _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
 
@@ -15642,11 +15768,41 @@ class AIAgent:
         """
         from agent.transports.codex_app_server_session import CodexAppServerSession
 
+        requested_repo = _extract_codex_repo_set_path(user_message)
+        if requested_repo is not None:
+            repo_root = _normalize_codex_repo_dir(requested_repo)
+            if not repo_root:
+                return _append_codex_control_response(
+                    messages,
+                    _codex_repo_missing_message(requested_repo),
+                )
+            existing_session = getattr(self, "_codex_session", None)
+            if existing_session is not None:
+                try:
+                    existing_session.close()
+                except Exception:
+                    logger.debug("codex session close during repo switch raised", exc_info=True)
+                self._codex_session = None
+            self._codex_repo_root = repo_root
+            return _append_codex_control_response(
+                messages,
+                _codex_repo_set_message(repo_root),
+            )
+
+        repo_root = _normalize_codex_repo_dir(
+            getattr(self, "_codex_repo_root", None)
+        )
+        if not repo_root:
+            return _append_codex_control_response(
+                messages,
+                _codex_repo_required_message(),
+            )
+        self._codex_repo_root = repo_root
+
         # Lazy session: one CodexAppServerSession per AIAgent instance.
         # Spawned on first turn, reused across turns, closed at AIAgent
         # shutdown (see _cleanup hook).
         if not hasattr(self, "_codex_session") or self._codex_session is None:
-            cwd = _resolve_codex_app_server_cwd(getattr(self, "session_cwd", None))
             # Approval callback: defer to Hermes' standard prompt flow if a
             # CLI thread has installed one. Gateway / cron contexts get the
             # codex-side fail-closed default.
@@ -15656,7 +15812,7 @@ class AIAgent:
             except Exception:
                 approval_callback = None
             self._codex_session = CodexAppServerSession(
-                cwd=cwd,
+                cwd=repo_root,
                 approval_callback=approval_callback,
                 approval_session_key=getattr(self, "_gateway_session_key", None)
                 or effective_task_id,
@@ -15687,7 +15843,14 @@ class AIAgent:
             logger.debug("codex skill injection raised", exc_info=True)
 
         try:
-            turn = self._codex_session.run_turn(user_input=codex_user_message)
+            self._emit_codex_interim(f"\u5f53\u524d repo: {repo_root}")
+            turn = self._codex_session.run_turn(
+                user_input=_wrap_codex_app_server_user_message(
+                    codex_user_message,
+                    repo_root=repo_root,
+                ),
+                turn_timeout=_resolve_codex_app_server_turn_timeout(),
+            )
         except Exception as exc:
             logger.exception("codex app-server turn failed")
             return {

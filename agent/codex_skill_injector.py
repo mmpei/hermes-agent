@@ -1,7 +1,7 @@
 """Select Hermes skills and inject them into Codex app-server turns.
 
 Codex app-server does not receive Hermes' tool schema, so it cannot call
-``skill_view`` directly.  This module performs a small deterministic selection
+``skill_view`` directly. This module performs a small deterministic selection
 pass on the Hermes side, loads matching SKILL.md content, and prefixes the
 Codex user input with the selected skill instructions.
 """
@@ -20,6 +20,63 @@ _WORD_RE = re.compile(r"[\w\-/]+", re.UNICODE)
 _DEFAULT_MAX_SKILLS = 3
 _DEFAULT_MAX_CHARS_PER_SKILL = 6000
 _DEFAULT_MAX_TOTAL_CHARS = 18000
+_DEFAULT_MIN_SCORE = 8
+
+_CODING_QUERY_TOKENS = {
+    "code",
+    "coding",
+    "software",
+    "development",
+    "deploy",
+    "deployment",
+    "test",
+    "testing",
+    "debug",
+    "debugging",
+    "build",
+    "compile",
+    "package",
+    "devops",
+    "ops",
+    "代码",
+    "编程",
+    "开发",
+    "研发",
+    "发布",
+    "部署",
+    "测试",
+    "调试",
+    "构建",
+    "打包",
+    "编译",
+    "运维",
+}
+
+_CODING_SKILL_MARKERS = {
+    "code",
+    "coding",
+    "software",
+    "development",
+    "devops",
+    "deploy",
+    "test",
+    "debug",
+    "build",
+    "github",
+    "service",
+    "backend",
+    "frontend",
+    "代码",
+    "编程",
+    "开发",
+    "研发",
+    "发布",
+    "部署",
+    "测试",
+    "调试",
+    "构建",
+    "编译",
+}
 
 
 @dataclass(frozen=True)
@@ -37,13 +94,13 @@ def inject_relevant_skills_for_codex(
     max_skills: int = _DEFAULT_MAX_SKILLS,
     max_chars_per_skill: int = _DEFAULT_MAX_CHARS_PER_SKILL,
     max_total_chars: int = _DEFAULT_MAX_TOTAL_CHARS,
+    min_score: int = _DEFAULT_MIN_SCORE,
 ) -> tuple[str, list[SelectedCodexSkill]]:
     """Return ``(possibly_prefixed_user_message, selected_skills)``.
 
-    The selector is intentionally deterministic: it scores skill names,
-    descriptions, categories, and tags against the current request plus a small
-    slice of recent conversation.  No auxiliary LLM call is made, so skill
-    injection cannot fail because a side provider is unavailable.
+    Selection is deterministic and anchored to the current user request. We do
+    not score recent assistant text because generic follow-ups like "continue"
+    can otherwise inherit stale topics and inject unrelated skills.
     """
     message = user_message or ""
     if max_skills <= 0 or max_total_chars <= 0:
@@ -56,6 +113,7 @@ def inject_relevant_skills_for_codex(
             message,
             conversation_history=conversation_history,
             max_skills=max_skills,
+            min_score=min_score,
         )
         if not selected:
             return message, []
@@ -129,6 +187,7 @@ def _select_skills(
     *,
     conversation_history: list[dict[str, Any]] | None,
     max_skills: int,
+    min_score: int = _DEFAULT_MIN_SCORE,
 ) -> list[tuple[dict[str, Any], int]]:
     query_text = _selection_text(user_message, conversation_history)
     query_tokens = _tokens(query_text)
@@ -139,7 +198,7 @@ def _select_skills(
     scored: list[tuple[dict[str, Any], int]] = []
     for meta in candidates:
         score = _score_skill(meta, query_tokens, query_text)
-        if score > 0:
+        if score >= min_score:
             scored.append((meta, score))
 
     scored.sort(
@@ -155,17 +214,7 @@ def _select_skills(
 def _selection_text(
     user_message: str, conversation_history: list[dict[str, Any]] | None
 ) -> str:
-    parts = [user_message or ""]
-    for msg in (conversation_history or [])[-8:]:
-        if not isinstance(msg, dict):
-            continue
-        role = msg.get("role")
-        if role not in {"user", "assistant"}:
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            parts.append(content[:1000])
-    return "\n".join(parts).lower()
+    return (user_message or "").lower()
 
 
 def _score_skill(meta: dict[str, Any], query_tokens: set[str], query_text: str) -> int:
@@ -193,20 +242,9 @@ def _score_skill(meta: dict[str, Any], query_tokens: set[str], query_text: str) 
     if category_lower and category_lower in query_text:
         score += 6
 
-    # Coding/deployment requests should strongly prefer workflow skills whose
-    # metadata advertises software/devops domains.
-    if query_tokens & {
-        "code", "coding", "编程", "代码", "开发", "测试", "test", "deploy",
-        "deployment", "发布", "构建", "build", "debug", "调试",
-    }:
+    if query_tokens & _CODING_QUERY_TOKENS:
         haystack = f"{name} {category} {description} {tag_text}".lower()
-        if any(
-            marker in haystack
-            for marker in (
-                "code", "coding", "software", "development", "devops",
-                "deploy", "test", "debug", "github",
-            )
-        ):
+        if any(marker in haystack for marker in _CODING_SKILL_MARKERS):
             score += 5
 
     return score
@@ -234,11 +272,15 @@ def _semantic_tokens_for_query(query_text: str) -> set[str]:
         "代码": {"code", "coding", "software", "development"},
         "编程": {"code", "coding", "software", "development"},
         "开发": {"code", "software", "development"},
+        "研发": {"code", "software", "development"},
         "调试": {"debug", "debugging"},
         "构建": {"build"},
         "打包": {"build", "package"},
+        "编译": {"build", "compile"},
         "环境": {"environment", "devops"},
         "运维": {"ops", "devops"},
+        "服务": {"service"},
+        "异常": {"debug", "debugging"},
         "飞书": {"feishu", "lark"},
     }
     tokens: set[str] = set()

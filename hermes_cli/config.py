@@ -483,6 +483,13 @@ DEFAULT_CONFIG = {
         # rather than pinning the running-agent guard forever.  CLI clarify
         # blocks indefinitely (input() is synchronous) and ignores this.
         "clarify_timeout": 600,
+        # Wall-clock timeout for one Codex app-server turn (seconds).
+        # Codex app-server is used for coding-runtime delegation; code/test
+        # turns can legitimately run longer than the gateway inactivity
+        # timeout because Codex emits activity while working. 0 = unlimited
+        # is intentionally not supported here because the app-server adapter
+        # needs a bounded deadline to interrupt stuck child processes.
+        "codex_app_server_turn_timeout": 3600,
         # Periodic "still working" notification interval (seconds).
         # Sends a status message every N seconds so the user knows the
         # agent hasn't died during long tasks.  0 = disable notifications.

@@ -64,6 +64,42 @@ _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
 
+_LOW_SIGNAL_TERMINAL_RE = re.compile(
+    r"""
+    ^\s*
+    (?:
+        (?:/bin/)?bash\s+-lc\s+)?
+        (?P<quote>['"])?\s*
+    (?:
+        ls(?:\s|$)
+        | pwd\s*$
+        | git\s+status(?:\s|$)
+        | rg\s+--files(?:\s|$)
+        | find\s+[^|;&]*(?:\s+-maxdepth\s+\d+)?(?:\s|$)
+        | sed\s+-n\s+['"]?\d+,\d+p['"]?\s+(?:AGENTS|CLAUDE|README|MEMORY)
+        | cat\s+(?:backend/|frontend/)?package\.json\s*$
+        | test\s+-[fd]\s+[^|;&]+(?:\.env|node_modules)\s*$
+        | ss\s+-ltnp\s*$
+        | ps\s+-ef\s+\|\s+rg\s+
+        | awk\s+
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _should_suppress_tool_progress(tool_name: str = None, preview: str = None, args: dict = None) -> bool:
+    """Hide low-signal terminal reconnaissance from chat progress bubbles."""
+    if tool_name != "terminal":
+        return False
+    command = ""
+    if isinstance(args, dict):
+        command = str(args.get("command") or "")
+    command = command or str(preview or "")
+    if not command:
+        return False
+    return bool(_LOW_SIGNAL_TERMINAL_RE.search(command.strip()))
+
 
 def _telegramize_command_mentions(text: str, platform: Any) -> str:
     """Rewrite slash-command mentions to Telegram-valid command names.
@@ -14400,6 +14436,9 @@ class GatewayRunner:
 
             # Only act on tool.started events (ignore tool.completed, reasoning.available, etc.)
             if event_type not in {"tool.started",}:
+                return
+
+            if _should_suppress_tool_progress(tool_name, preview, args):
                 return
 
             # Suppress tool-progress bubbles once the user has sent `stop`.
